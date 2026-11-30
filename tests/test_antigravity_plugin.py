@@ -1230,6 +1230,70 @@ class AntigravityPluginTests(unittest.TestCase):
         proc.terminate.assert_called_once()
         self.assertFalse(client._worker_lock.locked())
 
+    # Real agy log line of the 2026-11-30 incident (cli-20261130_115450.log): a
+    # quota-exhausted turn whose result event was an empty SUCCESS. Hermes read
+    # the resulting "empty result" as a context overflow and auto-reset a
+    # 49-token Telegram session instead of failing over.
+    _QUOTA_LOG_LINE = (
+        "E1130 11:54:52.649180     710 errorreport.go:282] agent executor error: "
+        "generating and executing: transport error (ResourceExhausted, HTTP 429): "
+        "Individual quota reached. Please upgrade your subscription to increase your limits. "
+        "Resets in 72h5m27s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. "
+        "Please upgrade your subscription to increase your limits. Resets in 72h5m27s.\n"
+    )
+    _EMPTY_SUCCESS_EVENTS = [
+        json.dumps({"event": "init", "conversation_id": "conv-empty-success-quota"}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS"}}),
+    ]
+
+    def _assert_empty_success_with_quota_log_is_rate_limit(self, client: AntigravityClient, proc: MagicMock) -> None:
+        log_dir = Path(client._isolated_gemini_dir) / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "cli-20261130_115450.log").write_text(self._QUOTA_LOG_LINE, encoding="utf-8")
+
+        with patch("subprocess.Popen", return_value=proc):
+            stream = client.chat.completions.create(
+                model="gemini-3.8-flash-medium",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=True,
+                timeout=30.0,
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                list(stream)
+
+        message = str(ctx.exception)
+        self.assertTrue(message.startswith("Antigravity model error: RESOURCE_EXHAUSTED (code 429)"), message)
+        self.assertNotIn("empty result", message)
+        verdict = get_provider_profile("antigravity-oauth").classify_api_error(ctx.exception)
+        self.assertEqual(verdict, {"reason": "rate_limit", "retryable": False})
+
+    def test_worker_empty_success_with_quota_in_log_is_quota_error(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        proc = self._scripted_proc(self._EMPTY_SUCCESS_EVENTS, alive=True)
+
+        self._assert_empty_success_with_quota_log_is_rate_limit(client, proc)
+
+        self.assertIsNone(client._worker_proc)
+        proc.terminate.assert_called_once()
+        self.assertFalse(client._worker_lock.locked())
+
+    def test_oneshot_empty_success_with_quota_in_log_is_quota_error(self):
+        # Worker lock held by the test to force the oneshot path, as in
+        # test_oneshot_error_status_without_error_field_fails_turn.
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        self.assertTrue(client._worker_lock.acquire(blocking=False))
+        proc = self._scripted_proc(self._EMPTY_SUCCESS_EVENTS, alive=False)
+        self.assertEqual(proc.poll.return_value, 0)
+
+        self._assert_empty_success_with_quota_log_is_rate_limit(client, proc)
+
+        client._worker_lock.release()
+        client.close()
+
     def test_worker_result_error_field_fails_turn_regardless_of_status(self):
         # A result carrying an "error" field must fail the turn whatever its
         # status says -- the reported pubsub failure arrived with a

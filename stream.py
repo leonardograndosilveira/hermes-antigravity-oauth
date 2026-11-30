@@ -565,6 +565,24 @@ class AntigravityStream(Iterator[Any]):
             total_tokens += self._omitted_tokens
         return input_tokens, output_tokens, total_tokens, cached_tokens
 
+    @staticmethod
+    def _raise_if_quota_logged(gemini_dir: Any, wall_start_time: float) -> None:
+        """Fail an output-less turn as a quota error when agy logged one.
+
+        agy can conclude a quota-exhausted turn with an empty SUCCESS result
+        and exit code 0, so the exit-code quota checks never run and the turn
+        used to surface as "empty result (status='SUCCESS')". Hermes
+        classifies that wording as a context overflow: it compressed and
+        auto-reset sessions of 37 to 4,352 tokens instead of failing over
+        (incident 2026-11-30; agent.log for 28-30/11 holds 17 such empty
+        results beside 69 explicit quota errors, none on days without
+        quota errors). Callers guard on "no output yet", like the exit-code
+        checks: deltas already yielded cannot be retracted by a failover.
+        """
+        quota_err = _check_early_quota_error(gemini_dir, min_mtime=wall_start_time)
+        if quota_err:
+            raise RuntimeError(f"Antigravity model error: {quota_err}")
+
     def _empty_result_message(
         self,
         *,
@@ -951,6 +969,8 @@ class AntigravityStream(Iterator[Any]):
                 # raises mid-way, so failing the turn is the only honest
                 # outcome.
                 if not neutralized_tool_step and not success and not output_truncated:
+                    if not has_content and not has_tool_calls:
+                        self._raise_if_quota_logged(gemini_dir, wall_start_time)
                     raise RuntimeError(
                         "Antigravity execution failed: "
                         + self._empty_result_message(
@@ -1044,6 +1064,8 @@ class AntigravityStream(Iterator[Any]):
                 # raises mid-way -- so the turn fails, and the finally's
                 # close() terminates the worker that broke it.
                 if not neutralized_tool_step and not success and not output_truncated:
+                    if not has_content and not has_tool_calls:
+                        self._raise_if_quota_logged(gemini_dir, wall_start_time)
                     raise RuntimeError(
                         "Antigravity execution failed: "
                         + self._empty_result_message(
